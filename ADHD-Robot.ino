@@ -6,21 +6,17 @@
 // ============================================================
 // TFT DISPLAY
 // ============================================================
-
 MCUFRIEND_kbv tft;
 
 // ============================================================
 // PIN DEFINITIONS
 // ============================================================
-
 const int pirPin = 22;
-
-// Touchscreen pins
+const int lightPin = 34;
 const int XP = 8;
 const int XM = A2;
 const int YP = A3;
 const int YM = 9;
-
 const int TOUCH_RESISTANCE = 300;
 
 TouchScreen touchScreen(XP, YP, XM, YM, TOUCH_RESISTANCE);
@@ -28,7 +24,6 @@ TouchScreen touchScreen(XP, YP, XM, YM, TOUCH_RESISTANCE);
 // ============================================================
 // TOUCHSCREEN CALIBRATION
 // ============================================================
-
 const int TS_LEFT = 917;
 const int TS_RIGHT = 121;
 const int TS_TOP = 68;
@@ -40,7 +35,6 @@ const int MAX_PRESSURE = 1000;
 // ============================================================
 // DISPLAY SETTINGS
 // ============================================================
-
 const uint16_t COLOR_WHITE = 0xFFFF;
 const uint16_t COLOR_BLACK = 0x0000;
 const uint16_t COLOR_BUTTON = 0xD6BA;
@@ -55,27 +49,89 @@ const int16_t START_HEIGHT = 42;
 // STEPPER MOTOR
 // ============================================================
 
-// ULN2003 pins:
-// IN1 = 24
-// IN2 = 25
-// IN3 = 26
-// IN4 = 27
-//
-// HALF4WIRE sequence: IN1, IN3, IN2, IN4
-
+// FULL4WIRE sequence: IN1, IN3, IN2, IN4
 AccelStepper stepper(
-  AccelStepper::HALF4WIRE,
+  AccelStepper::FULL4WIRE,
   24, 28, 26, 30
 );
 
-// 4096 steps = approximately 360 degrees
-const long activePosition = 2048;
-const long homePosition = 0;
+// Approximately 1024 full steps = 180 degrees.
+// Calibrate this value for your particular motor.
+const long HALF_ROTATION_STEPS = 1024;
+
+const float MOTOR_MAX_SPEED = 900.0;
+const float MOTOR_ACCELERATION = 1800.0;
+
+// ============================================================
+// BUZZER SETTINGS
+// ============================================================
+const uint8_t buzzerPin = 32;
+
+// true  = passive buzzer (variable pitch)
+// false = active buzzer (fixed pitch)
+const bool USE_PASSIVE_BUZZER = true;
+
+bool buzzerActive = false;
+bool buzzerOutputOn = false;
+
+uint32_t buzzerStartMillis = 0;
+uint32_t nextBuzzerToggleMillis = 0;
+
+// ============================================================
+// FINISH TUNE
+// ============================================================
+const int tuneNotes[] = {
+  523, 659, 784, 1047, 784, 1047, 1319
+};
+
+const uint16_t tuneDurations[] = {
+  180, 180, 180, 350, 180, 180, 500
+};
+
+const uint8_t TUNE_LENGTH =
+  sizeof(tuneNotes) / sizeof(tuneNotes[0]);
+
+bool tuneActive = false;
+uint8_t tuneNoteIndex = 0;
+uint32_t nextTuneMillis = 0;
+
+// ============================================================
+// SESSION CONTROL
+// ============================================================
+bool robotLogicEnabled = false;
+bool timerEnding = false;
+
+// ============================================================
+// PIR TIMERS
+// ============================================================
+const uint32_t MOTION_DELAY_MS = 5000UL;
+const uint32_t NO_MOTION_DELAY_MS = 7000UL;
+const uint32_t NO_MOTION_BUZZER_DELAY_MS = 7000UL;
+const uint32_t SAD_STAY_TIME_MS = 45000UL;
+
+uint32_t motionTimerStart = 0;
+uint32_t noMotionTimerStart = 0;
+
+uint32_t lastPirPrintMillis = 0;
+int previousPirState = -1;
+
+// ============================================================
+// MOTION STATES
+// ============================================================
+enum MotionState {
+  HOME_HAPPY,
+  MOVING_TO_SAD,
+  AT_SAD,
+  MOVING_TO_HAPPY
+};
+
+MotionState motionState = HOME_HAPPY;
+
+uint32_t sadArrivalMillis = 0;
 
 // ============================================================
 // BUTTON CLASS
 // ============================================================
-
 struct Button {
   int16_t x;
   int16_t y;
@@ -85,8 +141,6 @@ struct Button {
   const char *label;
 };
 
-// Timer buttons
-
 Button buttons[] = {
   { 32, 118, 82, 44,   60, "+1 Min"  },
   {126, 118, 82, 44,  600, "+10 Min" },
@@ -95,12 +149,11 @@ Button buttons[] = {
 };
 
 // ============================================================
-// TIMER VARIABLES
+// TFT COUNTDOWN VARIABLES
 // ============================================================
-
 uint32_t remainingSeconds = 0;
-
 bool countdownActive = false;
+
 uint32_t lastCountdownMillis = 0;
 
 bool completionMessageActive = false;
@@ -109,27 +162,49 @@ uint32_t completionMessageStartMillis = 0;
 // ============================================================
 // TOUCHSCREEN VARIABLES
 // ============================================================
-
 bool touchArmed = true;
 uint32_t lastTouchMillis = 0;
 
 // ============================================================
-// PIR VARIABLES
+// FUNCTION DECLARATIONS
 // ============================================================
-
-int lastPirState = LOW;
+void drawScreen();
+void drawTimer();
+void drawStartButton();
+void checkTouchscreen(uint32_t now);
+void handleTouch(int16_t x, int16_t y);
+void updateCountdown(uint32_t now);
+void checkPIR(uint32_t now);
+void updateBuzzer(uint32_t now);
+void updateTune(uint32_t now);
+void startBuzzer(uint32_t now);
+void stopBuzzer();
+void startFinishTune(uint32_t now);
+void endSession(uint32_t now);
+void updateTimerEndReturn(uint32_t now);
+void restoreDisplayPins();
+void clearTimer();
+void drawCenteredText(
+  const char *text,
+  int16_t centerX,
+  int16_t centerY,
+  uint8_t textSize,
+  uint16_t color
+);
 
 // ============================================================
 // SETUP
 // ============================================================
-
 void setup() {
 
   Serial.begin(9600);
-
+  
   pinMode(pirPin, INPUT);
-
-  // Initialize TFT display
+  pinMode(buzzerPin, OUTPUT);
+  pinMode(lightPin, OUTPUT);
+  
+  digitalWrite(lightPin, LOW);
+  digitalWrite(buzzerPin, LOW);
 
   uint16_t ID = tft.readID();
 
@@ -140,46 +215,45 @@ void setup() {
   tft.begin(ID);
   tft.setRotation(0);
 
-  // Initialize stepper motor
+  stepper.setMaxSpeed(MOTOR_MAX_SPEED);
+  stepper.setAcceleration(MOTOR_ACCELERATION);
 
-  stepper.setMaxSpeed(550.0);
-  stepper.setAcceleration(1200.0);
+  // Starting position is HAPPY.
   stepper.setCurrentPosition(0);
 
-  // Read initial PIR state
-
-  lastPirState = digitalRead(pirPin);
-
-  if (lastPirState == HIGH) {
-    stepper.moveTo(activePosition);
-  }
-
-  // Draw initial screen
+  // Robot logic remains disabled until START is pressed.
+  robotLogicEnabled = false;
 
   drawScreen();
 
   Serial.println("System Ready.");
-  Serial.println("Waiting for PIR motion...");
+  Serial.println("Set the TFT timer and press START.");
+  Serial.println("Robot logic is disabled.");
 }
 
 // ============================================================
 // MAIN LOOP
 // ============================================================
-
 void loop() {
 
   uint32_t now = millis();
 
-  // 1. Update countdown timer
   updateCountdown(now);
 
-  // 2. Check touchscreen
   checkTouchscreen(now);
 
-  // 3. Check PIR sensor
-  checkPIR();
+  // PIR behavior only runs during an active session.
+  if (robotLogicEnabled) {
+    checkPIR(now);
+  }
 
-  // 4. Run stepper motor independently
+  // Handles return to HAPPY when TFT timer expires.
+  updateTimerEndReturn(now);
+
+  updateBuzzer(now);
+  updateTune(now);
+
+  // Non-blocking stepper operation.
   if (stepper.distanceToGo() != 0) {
 
     stepper.enableOutputs();
@@ -188,20 +262,15 @@ void loop() {
   } else {
 
     stepper.disableOutputs();
-
   }
-
 }
 
 // ============================================================
 // TOUCHSCREEN
 // ============================================================
-
 void checkTouchscreen(uint32_t now) {
 
   TSPoint point = touchScreen.getPoint();
-
-  // Restore TFT display pins after touchscreen reading
 
   restoreDisplayPins();
 
@@ -209,14 +278,10 @@ void checkTouchscreen(uint32_t now) {
     point.z > MIN_PRESSURE &&
     point.z < MAX_PRESSURE;
 
-  // Re-arm touchscreen after finger is released
-
   if (!isTouched) {
     touchArmed = true;
     return;
   }
-
-  // Prevent repeated touches
 
   if (!touchArmed || now - lastTouchMillis < 180) {
     return;
@@ -224,8 +289,6 @@ void checkTouchscreen(uint32_t now) {
 
   touchArmed = false;
   lastTouchMillis = now;
-
-  // Convert touchscreen coordinates
 
   int16_t x = map(
     point.x,
@@ -250,43 +313,8 @@ void checkTouchscreen(uint32_t now) {
 }
 
 // ============================================================
-// PIR SENSOR
+// DRAW CENTERED TEXT
 // ============================================================
-
-void checkPIR() {
-
-  int currentPirState = digitalRead(pirPin);
-
-  // Only update target when PIR state changes
-
-  if (currentPirState != lastPirState) {
-
-    if (currentPirState == HIGH) {
-
-      Serial.println(
-        "Motion DETECTED -> Moving to target position"
-      );
-
-      stepper.moveTo(activePosition);
-
-    } else {
-
-      Serial.println(
-        "Motion STOPPED -> Returning to home position"
-      );
-
-      stepper.moveTo(homePosition);
-
-    }
-
-    lastPirState = currentPirState;
-  }
-}
-
-// ============================================================
-// TFT SCREEN FUNCTIONS
-// ============================================================
-
 void drawCenteredText(
   const char *text,
   int16_t centerX,
@@ -325,14 +353,12 @@ void drawCenteredText(
 // ============================================================
 // POWER BUTTON
 // ============================================================
-
 void drawPowerButton() {
 
   const int16_t centerX = tft.width() - 34;
   const int16_t centerY = 35;
 
   tft.fillCircle(centerX, centerY, 20, COLOR_POWER);
-
   tft.drawCircle(centerX, centerY, 20, COLOR_POWER);
 
   tft.drawCircle(
@@ -362,7 +388,6 @@ void drawPowerButton() {
 // ============================================================
 // TIMER BUTTONS
 // ============================================================
-
 void drawButton(const Button &button) {
 
   tft.fillRoundRect(
@@ -386,11 +411,9 @@ void drawButton(const Button &button) {
 // ============================================================
 // DRAW TIMER
 // ============================================================
-
 void drawTimer() {
 
-  char displayText[16];
-
+  char displayText[20];
   const char *textToDraw;
 
   if (completionMessageActive) {
@@ -399,16 +422,33 @@ void drawTimer() {
 
   } else {
 
-    uint32_t minutes = remainingSeconds / 60;
+    uint32_t hours = remainingSeconds / 3600;
+    uint32_t minutes = (remainingSeconds % 3600) / 60;
     uint8_t seconds = remainingSeconds % 60;
 
-    snprintf(
-      displayText,
-      sizeof(displayText),
-      "%lu:%02u",
-      (unsigned long)minutes,
-      seconds
-    );
+    if (hours > 0) {
+
+      // Example: 1:05:30
+      snprintf(
+        displayText,
+        sizeof(displayText),
+        "%lu:%02lu:%02u",
+        (unsigned long)hours,
+        (unsigned long)minutes,
+        seconds
+      );
+
+    } else {
+
+      // Example: 05:30
+      snprintf(
+        displayText,
+        sizeof(displayText),
+        "%02lu:%02u",
+        (unsigned long)minutes,
+        seconds
+      );
+    }
 
     textToDraw = displayText;
   }
@@ -433,7 +473,6 @@ void drawTimer() {
 // ============================================================
 // START BUTTON
 // ============================================================
-
 void drawStartButton() {
 
   tft.fillRoundRect(
@@ -457,13 +496,11 @@ void drawStartButton() {
 // ============================================================
 // DRAW ENTIRE SCREEN
 // ============================================================
-
 void drawScreen() {
 
   tft.fillScreen(COLOR_WHITE);
 
   drawPowerButton();
-
   drawTimer();
 
   drawCenteredText(
@@ -489,10 +526,7 @@ void drawScreen() {
 // ============================================================
 // COUNTDOWN TIMER
 // ============================================================
-
 void updateCountdown(uint32_t now) {
-
-  // Completion message stays visible for 3 seconds
 
   if (completionMessageActive) {
 
@@ -502,7 +536,6 @@ void updateCountdown(uint32_t now) {
 
       completionMessageActive = false;
       drawTimer();
-
     }
 
     return;
@@ -524,28 +557,27 @@ void updateCountdown(uint32_t now) {
   if (elapsedSeconds >= remainingSeconds) {
 
     remainingSeconds = 0;
-
     countdownActive = false;
+    digitalWrite(lightPin, LOW);
 
     completionMessageActive = true;
-
     completionMessageStartMillis = now;
 
+    drawTimer();
     drawStartButton();
+
+    endSession(now);
 
   } else {
 
     remainingSeconds -= elapsedSeconds;
-
+    drawTimer();
   }
-
-  drawTimer();
 }
 
 // ============================================================
 // RESTORE TFT PINS
 // ============================================================
-
 void restoreDisplayPins() {
 
   pinMode(XM, OUTPUT);
@@ -555,33 +587,38 @@ void restoreDisplayPins() {
 // ============================================================
 // CLEAR TIMER
 // ============================================================
-
 void clearTimer() {
-
+  digitalWrite(lightPin, LOW);
   remainingSeconds = 0;
-
   countdownActive = false;
-
   completionMessageActive = false;
 
+  robotLogicEnabled = false;
+
+  // Clearing the timer cancels any pending finish tune.
+  tuneActive = false;
+  stopBuzzer();
+
+  // Do not interrupt a motor movement abruptly.
+  // If a movement is underway, the next START is blocked
+  // until the movement is completed.
   lastCountdownMillis = millis();
 
   drawTimer();
-
   drawStartButton();
+
+  Serial.println("Timer cleared. Robot logic disabled.");
 }
 
 // ============================================================
 // HANDLE TOUCH INPUT
 // ============================================================
-
 void handleTouch(int16_t x, int16_t y) {
 
   const int16_t powerX = tft.width() - 34;
   const int16_t powerY = 35;
 
   // POWER / CLEAR BUTTON
-
   if (
     x >= powerX - 32 &&
     x < tft.width() &&
@@ -594,7 +631,6 @@ void handleTouch(int16_t x, int16_t y) {
   }
 
   // START BUTTON
-
   if (
     x >= START_X &&
     x < START_X + START_WIDTH &&
@@ -604,12 +640,32 @@ void handleTouch(int16_t x, int16_t y) {
 
     if (
       !countdownActive &&
-      remainingSeconds > 0
+      remainingSeconds > 0 &&
+      !timerEnding &&
+      stepper.distanceToGo() == 0 &&
+      !tuneActive
     ) {
 
+      // Start TFT countdown.
       countdownActive = true;
-
       lastCountdownMillis = millis();
+
+      // Turn on light to signify robot is on
+      digitalWrite(lightPin, HIGH);
+
+      // Enable robot logic.
+      robotLogicEnabled = true;
+
+      // Begin a fresh PIR cycle.
+      motionTimerStart = millis();
+      noMotionTimerStart = millis();
+      previousPirState = -1;
+
+      lastPirPrintMillis = 0;
+
+      Serial.println();
+      Serial.println("TIMER STARTED!");
+      Serial.println("Robot logic enabled.");
 
       drawStartButton();
     }
@@ -618,7 +674,6 @@ void handleTouch(int16_t x, int16_t y) {
   }
 
   // TIMER ADDITION BUTTONS
-
   for (
     uint8_t i = 0;
     i < sizeof(buttons) / sizeof(buttons[0]);
@@ -634,13 +689,451 @@ void handleTouch(int16_t x, int16_t y) {
       y < button.y + button.height
     ) {
 
-      completionMessageActive = false;
+      if (!countdownActive && !timerEnding) {
 
-      remainingSeconds += button.secondsToAdd;
+        completionMessageActive = false;
 
-      drawTimer();
+        remainingSeconds += button.secondsToAdd;
+
+        drawTimer();
+      }
 
       return;
     }
+  }
+}
+
+// ============================================================
+// START WARNING BUZZER
+// ============================================================
+void startBuzzer(uint32_t now) {
+
+  buzzerActive = true;
+  buzzerOutputOn = false;
+
+  buzzerStartMillis = now;
+  nextBuzzerToggleMillis = now;
+
+  Serial.println();
+  Serial.println("BUZZER STARTED!");
+  Serial.println("Beeping will get faster.");
+
+  if (USE_PASSIVE_BUZZER) {
+    Serial.println("Passive buzzer: pitch will increase.");
+  } else {
+    Serial.println("Active buzzer: fixed pitch.");
+  }
+}
+
+// ============================================================
+// STOP BUZZER
+// ============================================================
+void stopBuzzer() {
+
+  buzzerActive = false;
+  buzzerOutputOn = false;
+
+  noTone(buzzerPin);
+  digitalWrite(buzzerPin, LOW);
+}
+
+// ============================================================
+// UPDATE WARNING BUZZER
+// ============================================================
+void updateBuzzer(uint32_t now) {
+
+  if (!buzzerActive) {
+    return;
+  }
+
+  uint32_t elapsed = now - buzzerStartMillis;
+
+  uint32_t progress = min(elapsed, 38000UL);
+
+  int beepInterval = map(
+    progress,
+    0,
+    38000,
+    1000,
+    150
+  );
+
+  int beepFrequency = map(
+    progress,
+    0,
+    38000,
+    400,
+    2500
+  );
+
+  int beepDuration = min(100, beepInterval / 2);
+
+  if (now >= nextBuzzerToggleMillis) {
+
+    buzzerOutputOn = !buzzerOutputOn;
+
+    if (buzzerOutputOn) {
+
+      if (USE_PASSIVE_BUZZER) {
+        tone(buzzerPin, beepFrequency);
+      } else {
+        digitalWrite(buzzerPin, HIGH);
+      }
+
+      nextBuzzerToggleMillis = now + beepDuration;
+
+    } else {
+
+      noTone(buzzerPin);
+      digitalWrite(buzzerPin, LOW);
+
+      nextBuzzerToggleMillis =
+        now + (beepInterval - beepDuration);
+    }
+  }
+}
+
+// ============================================================
+// START FINISH TUNE
+// ============================================================
+void startFinishTune(uint32_t now) {
+
+  Serial.println();
+  Serial.println("HAPPY POSITION REACHED!");
+  Serial.println("Playing finish tune.");
+
+  tuneActive = true;
+  tuneNoteIndex = 0;
+  nextTuneMillis = now;
+}
+
+// ============================================================
+// UPDATE FINISH TUNE
+// ============================================================
+void updateTune(uint32_t now) {
+
+  if (!tuneActive) {
+    return;
+  }
+
+  if (now < nextTuneMillis) {
+    return;
+  }
+
+  if (tuneNoteIndex >= TUNE_LENGTH) {
+
+    tuneActive = false;
+
+    noTone(buzzerPin);
+    digitalWrite(buzzerPin, LOW);
+
+    Serial.println("Finish tune completed.");
+
+    return;
+  }
+
+  int frequency = tuneNotes[tuneNoteIndex];
+
+  uint16_t duration = tuneDurations[tuneNoteIndex];
+
+  if (frequency > 0) {
+
+    // Passive buzzer plays the melody.
+    // Active buzzer produces its fixed pitch.
+    tone(buzzerPin, frequency, duration - 20);
+
+  } else {
+
+    noTone(buzzerPin);
+  }
+
+  nextTuneMillis = now + duration;
+
+  tuneNoteIndex++;
+}
+
+// ============================================================
+// END SESSION WHEN TFT TIMER REACHES ZERO
+// ============================================================
+void endSession(uint32_t now) {
+
+  Serial.println();
+  Serial.println("TFT TIMER FINISHED!");
+  Serial.println("Disabling PIR logic.");
+
+  robotLogicEnabled = false;
+  timerEnding = true;
+
+  stopBuzzer();
+
+  tuneActive = false;
+  noTone(buzzerPin);
+
+  // If already at HAPPY, play the tune immediately.
+  if (
+    motionState == HOME_HAPPY &&
+    stepper.distanceToGo() == 0
+  ) {
+
+    timerEnding = false;
+
+    startFinishTune(now);
+  }
+}
+
+// ============================================================
+// RETURN TO HAPPY AFTER TFT TIMER ENDS
+// ============================================================
+void updateTimerEndReturn(uint32_t now) {
+
+  if (!timerEnding) {
+    return;
+  }
+
+  switch (motionState) {
+
+    case HOME_HAPPY:
+
+      if (stepper.distanceToGo() == 0) {
+
+        timerEnding = false;
+        startFinishTune(now);
+      }
+
+      break;
+
+    case MOVING_TO_SAD:
+
+      // Finish reaching SAD, then continue forward.
+      if (stepper.distanceToGo() == 0) {
+
+        Serial.println("Reached SAD.");
+        Serial.println("Continuing forward to HAPPY.");
+
+        stepper.move(HALF_ROTATION_STEPS);
+
+        motionState = MOVING_TO_HAPPY;
+      }
+
+      break;
+
+    case AT_SAD:
+
+      Serial.println("Returning forward to HAPPY.");
+
+      stepper.move(HALF_ROTATION_STEPS);
+
+      motionState = MOVING_TO_HAPPY;
+
+      break;
+
+    case MOVING_TO_HAPPY:
+
+      if (stepper.distanceToGo() == 0) {
+
+        Serial.println("Reached HAPPY position.");
+
+        motionState = HOME_HAPPY;
+        timerEnding = false;
+
+        startFinishTune(now);
+      }
+
+      break;
+  }
+}
+
+// ============================================================
+// PIR MOTION CONTROL
+// ============================================================
+void checkPIR(uint32_t now) {
+
+  int currentPirState = digitalRead(pirPin);
+
+  // ==========================================
+  // DETECT PIR STATE CHANGES
+  // ==========================================
+  if (currentPirState != previousPirState) {
+
+    previousPirState = currentPirState;
+
+    if (currentPirState == HIGH) {
+
+      motionTimerStart = now;
+
+      Serial.println();
+      Serial.println("!!! MOTION DETECTED !!!");
+      Serial.println("Motion timer started: 5 seconds.");
+
+    } else {
+
+      noMotionTimerStart = now;
+
+      Serial.println();
+      Serial.println("NO MOTION DETECTED!");
+      Serial.println("No-motion countdown started: 7 seconds.");
+    }
+
+    lastPirPrintMillis = 0;
+  }
+
+  // ==========================================
+  // MOTION TIMER: RESTART EVERY 5 SECONDS
+  // ==========================================
+  if (currentPirState == HIGH) {
+
+    if (now - motionTimerStart >= MOTION_DELAY_MS) {
+
+      motionTimerStart = now;
+
+      Serial.println(
+        "Motion continues. Restarting 5-second timer."
+      );
+    }
+  }
+
+  // ==========================================
+  // NO-MOTION COUNTDOWN DISPLAY
+  // ==========================================
+  else {
+
+    uint32_t elapsed = now - noMotionTimerStart;
+
+    uint32_t remaining =
+      elapsed >= NO_MOTION_DELAY_MS
+        ? 0
+        : (NO_MOTION_DELAY_MS - elapsed + 999) / 1000;
+
+    if (now - lastPirPrintMillis >= 1000UL) {
+
+      lastPirPrintMillis = now;
+
+      Serial.print("No-motion countdown: ");
+      Serial.print(remaining);
+      Serial.println(" seconds");
+    }
+  }
+
+  // ==========================================
+  // MOTOR AND BUZZER STATE MACHINE
+  // ==========================================
+  switch (motionState) {
+
+    // ------------------------------------------
+    // HAPPY: WAIT FOR FIRST 7 SECONDS
+    // ------------------------------------------
+    case HOME_HAPPY:
+
+      if (
+        currentPirState == LOW &&
+        now - noMotionTimerStart >= NO_MOTION_DELAY_MS
+      ) {
+
+        Serial.println();
+        Serial.println("7 seconds without motion.");
+        Serial.println("Rotating 180 degrees to SAD.");
+
+        // Move forward 180 degrees.
+        stepper.move(HALF_ROTATION_STEPS);
+
+        motionState = MOVING_TO_SAD;
+      }
+
+      break;
+
+    // ------------------------------------------
+    // MOVING TO SAD
+    // ------------------------------------------
+    case MOVING_TO_SAD:
+
+      // Finish the entire movement.
+      // Motion does not reverse the motor.
+      if (stepper.distanceToGo() == 0) {
+
+        Serial.println("Reached SAD position.");
+
+        sadArrivalMillis = now;
+
+        // Start a fresh second countdown.
+        noMotionTimerStart = now;
+
+        Serial.println(
+          "Starting second 7-second no-motion countdown."
+        );
+
+        motionState = AT_SAD;
+      }
+
+      break;
+
+    // ------------------------------------------
+    // AT SAD: WAIT, BUZZ, THEN RETURN
+    // ------------------------------------------
+    case AT_SAD:
+
+      // Motion resets the second countdown.
+      if (currentPirState == HIGH) {
+
+        noMotionTimerStart = now;
+
+        if (buzzerActive) {
+
+          Serial.println(
+            "Motion detected. Stopping buzzer."
+          );
+
+          stopBuzzer();
+        }
+      }
+
+      // Start buzzer after another 7 seconds
+      // of continuous no motion.
+      if (
+        currentPirState == LOW &&
+        !buzzerActive &&
+        now - noMotionTimerStart >= NO_MOTION_BUZZER_DELAY_MS
+      ) {
+
+        Serial.println();
+        Serial.println("Second 7-second countdown finished.");
+
+        startBuzzer(now);
+      }
+
+      // 45 seconds total at SAD.
+      if (now - sadArrivalMillis >= SAD_STAY_TIME_MS) {
+
+        Serial.println();
+        Serial.println("45 seconds at SAD completed.");
+
+        stopBuzzer();
+
+        Serial.println(
+          "Rotating another 180 degrees forward to HAPPY."
+        );
+
+        // Continue another 180 degrees forward.
+        stepper.move(HALF_ROTATION_STEPS);
+
+        motionState = MOVING_TO_HAPPY;
+      }
+
+      break;
+
+    // ------------------------------------------
+    // MOVING BACK TO HAPPY
+    // ------------------------------------------
+    case MOVING_TO_HAPPY:
+
+      if (stepper.distanceToGo() == 0) {
+
+        Serial.println("Reached HAPPY position.");
+
+        noMotionTimerStart = now;
+
+        motionState = HOME_HAPPY;
+      }
+
+      break;
   }
 }
